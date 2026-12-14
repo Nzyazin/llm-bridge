@@ -26,12 +26,15 @@ powershell -NoProfile -ExecutionPolicy Bypass -File C:\OSPanel\domains\Golang\ll
 curl http://localhost:8766/healthz
 ```
 
-Or use the deploy helper, which also syncs `workspace/AGENTS.md` to the runtime
-workspace:
+Or use the deploy helper, which also syncs `workspace/AGENTS.md` and the
+launcher scripts from `runtime/` to the runtime directory:
 
 ```powershell
 powershell -NoProfile -ExecutionPolicy Bypass -File .\summbot-llm-bridge\deploy.ps1
 ```
+
+The deployed `register-summbot-autostart.ps1` registers a user logon task named
+`summbot-llm-bridge`.
 
 Runtime logs: `C:\OSPanel\domains\Golang\llm-bridge-summbot\bridge.log` and
 `bridge.err`.
