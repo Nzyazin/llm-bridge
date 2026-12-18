@@ -1,0 +1,14 @@
+cd /data/opt/quasar-bridge
+set -a
+. ./runtime.env
+set +a
+app/bin/quasar-bridge -config config.json -route 'нейросеть сколько будет два плюс два'
+app/bin/quasar-bridge -config config.json -route 'нейро сеть привет'
+app/bin/quasar-bridge -config config.json -route 'спроси ии про погоду'
+app/bin/quasar-bridge -config config.json -route 'спроси нейронку сколько времени'
+app/bin/quasar-bridge -config config.json -route 'спроси у нейросети анекдот'
+app/bin/quasar-bridge -config config.json -route 'что такое нейросеть'
+app/bin/quasar-bridge -config config.json -route 'акции сегодня'
+app/bin/quasar-bridge -config config.json -route 'какая погода'
+app/bin/quasar-bridge -config config.json -route 'включи свет'
+app/bin/quasar-bridge -config config.json -route 'спроси пасео привет'

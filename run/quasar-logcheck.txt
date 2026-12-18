@@ -1,0 +1,4 @@
+cd /data/opt/quasar-bridge
+tail -n 60 service.log
+echo ====TRANSCRIPT====
+tail -n 30 conversations.jsonl
