@@ -17,6 +17,7 @@ import (
 	"os/exec"
 	"path/filepath"
 	"regexp"
+	"strconv"
 	"strings"
 	"sync"
 	"time"
@@ -26,14 +27,15 @@ import (
 type config struct {
 	listenAddr        string
 	paseoBin          string
-	provider          string // paseo provider/model, e.g. "devin/swe-2-flash-medium"
-	workspaceID       string // paseo workspace hosting the voice session
+	provider          string // paseo provider/model, e.g. "devin/swe-2-flash-high"
+	workspaceID       string // paseo workspace hosting the bridge session
 	workspaceDir      string // used to create the workspace when workspaceID is empty
 	agentFile         string // persists the voice session agent id across restarts
 	devinBin          string // throwaway `devin -p` for the classifier fallback
 	devinModel        string
 	botToken          string
 	botChatID         string
+	contactsFile      string
 	timeout           time.Duration
 	voiceIdleTTL      time.Duration
 	authToken         string
@@ -44,6 +46,7 @@ type config struct {
 	opencodeBin       string
 	opencodeModel     string
 	opencodeVariant   string
+	repeatPhrases     map[string]bool // normalized "повтори"-family triggers
 }
 
 func envOr(key, def string) string {
@@ -66,17 +69,28 @@ func loadConfig() config {
 	if err != nil {
 		voiceIdleTTL = 30 * time.Minute
 	}
+	repeatList := defaultRepeatPhrases
+	if v := os.Getenv("REPEAT_PHRASES"); v != "" {
+		repeatList = strings.Split(v, ",")
+	}
+	repeatPhrases := map[string]bool{}
+	for _, p := range repeatList {
+		if n := normalizePhrase(p); n != "" {
+			repeatPhrases[n] = true
+		}
+	}
 	return config{
 		listenAddr:        envOr("LISTEN_ADDR", ":8765"),
 		paseoBin:          envOr("PASEO_BIN", "paseo"),
-		provider:          envOr("PASEO_PROVIDER", "devin/swe-2-flash-medium"),
+		provider:          envOr("PASEO_PROVIDER", "devin/swe-2-flash-high"),
 		workspaceID:       envOr("PASEO_WORKSPACE", "wks_b080f9f7ce6d8e09"),
 		workspaceDir:      envOr("VOICE_WORKSPACE_DIR", `C:\OSPanel\domains\Golang\voice-agent`),
 		agentFile:         envOr("VOICE_AGENT_FILE", "run/voice-agent.id"),
 		devinBin:          envOr("DEVIN_BIN", "devin"),
-		devinModel:        envOr("DEVIN_MODEL", "swe-2-flash-medium"),
+		devinModel:        envOr("DEVIN_MODEL", "swe-2-flash-high"),
 		botToken:          envOr("BOT_TOKEN", ""),
 		botChatID:         envOr("BOT_ID", ""),
+		contactsFile:      envOr("TG_CONTACTS_FILE", "run/tg-contacts.json"),
 		timeout:           timeout,
 		voiceIdleTTL:      voiceIdleTTL,
 		authToken:         os.Getenv("AUTH_TOKEN"),
@@ -87,6 +101,7 @@ func loadConfig() config {
 		opencodeBin:       envOr("OPENCODE_BIN", "opencode"),
 		opencodeModel:     envOr("OPENCODE_MODEL", "opencode/flint-40b-free"),
 		opencodeVariant:   envOr("OPENCODE_VARIANT", "low"),
+		repeatPhrases:     repeatPhrases,
 	}
 }
 
@@ -134,13 +149,15 @@ func writeOpenAIError(w http.ResponseWriter, status int, msg string) {
 // --- core ---
 
 type bridge struct {
-	cfg     config
-	mu      sync.Mutex // voice turns are serialized: one prompt at a time
-	tgHTTP  *http.Client
-	agentID string // paseo voice session; guarded by mu
+	cfg      config
+	mu       sync.Mutex // voice turns are serialized: one prompt at a time
+	tgHTTP   *http.Client
+	tgPoll   *http.Client
+	agentID  string // paseo voice session; guarded by mu
+	contacts *contactStore
 
 	replyMu  sync.Mutex
-	lastSent map[string]sentEntry // client IP -> last forwarded payload: repeats are refused
+	lastSent map[string]sentEntry // client|chat -> last forwarded payload: repeats are refused
 }
 
 type sentEntry struct {
@@ -152,7 +169,11 @@ type sentEntry struct {
 // the daemon treats calls as agent-originated and delivers them as
 // agent-messages instead of plain user prompts.
 func (b *bridge) paseoCmd(ctx context.Context, args ...string) ([]byte, error) {
-	cmd := exec.CommandContext(ctx, b.cfg.paseoBin, args...)
+	// paseo is a .cmd shim over Paseo.exe: CommandContext kills only the
+	// cmd.exe wrapper, the real CLI survives holding our stdout pipe and
+	// Output() hangs past the deadline. Wait in a goroutine and give up on
+	// ctx ourselves; taskkill /T takes down the whole tree when ctx fires.
+	cmd := exec.Command(b.cfg.paseoBin, args...)
 	env := os.Environ()
 	keep := env[:0]
 	for _, e := range env {
@@ -162,14 +183,24 @@ func (b *bridge) paseoCmd(ctx context.Context, args ...string) ([]byte, error) {
 		keep = append(keep, e)
 	}
 	cmd.Env = keep
-	out, err := cmd.Output()
-	if err != nil {
-		if ee, ok := err.(*exec.ExitError); ok {
-			return nil, fmt.Errorf("%w: %s", err, truncate(string(ee.Stderr), 200))
-		}
+	var out, stderr bytes.Buffer
+	cmd.Stdout = &out
+	cmd.Stderr = &stderr
+	if err := cmd.Start(); err != nil {
 		return nil, err
 	}
-	return out, nil
+	done := make(chan error, 1)
+	go func() { done <- cmd.Wait() }()
+	select {
+	case <-ctx.Done():
+		exec.Command("taskkill", "/PID", strconv.Itoa(cmd.Process.Pid), "/T", "/F").Run()
+		return nil, ctx.Err()
+	case err := <-done:
+		if err != nil {
+			return nil, fmt.Errorf("%w: %s", err, truncate(stderr.String(), 200))
+		}
+		return out.Bytes(), nil
+	}
 }
 
 func (b *bridge) ensureWorkspace(ctx context.Context) (string, error) {
@@ -238,6 +269,43 @@ func (b *bridge) voiceStale() bool {
 	return err != nil || time.Since(st.ModTime()) > b.cfg.voiceIdleTTL
 }
 
+func parsePaseoSendOutput(out []byte, agentID string) (status, message string) {
+	var r struct {
+		Status  string `json:"status"`
+		Message string `json:"message"`
+	}
+	if json.Unmarshal(out, &r) == nil {
+		return r.Status, r.Message
+	}
+
+	fields := strings.Fields(string(out))
+	for index, field := range fields {
+		if field == agentID && index+1 < len(fields) {
+			return fields[index+1], strings.Join(fields[index+2:], " ")
+		}
+	}
+	return "", ""
+}
+
+func (b *bridge) finishPaseoSend(ctx context.Context, agentID string, out []byte) (string, error) {
+	status, message := parsePaseoSendOutput(out, agentID)
+	switch status {
+	case "completed":
+		return b.fetchLastReply(ctx, agentID)
+	case "permission":
+		// Ask-mode agents can't wait for a human: deny the request and take
+		// whatever the agent settles on without the tool.
+		b.paseoCmd(ctx, "permit", "deny", agentID, "--all")
+		b.paseoCmd(ctx, "wait", agentID, "--timeout", "30")
+		if text, err := b.fetchLastReply(ctx, agentID); err == nil {
+			return text, nil
+		}
+		return "Такое действие мне нельзя.", nil
+	default:
+		return "", fmt.Errorf("paseo send status %q: %s", status, message)
+	}
+}
+
 // paseoSend delivers the prompt and waits for the turn; the reply itself is
 // read back from the agent timeline by fetchLastReply.
 func (b *bridge) paseoSend(ctx context.Context, agentID, prompt string) (string, error) {
@@ -247,53 +315,44 @@ func (b *bridge) paseoSend(ctx context.Context, agentID, prompt string) (string,
 	if err != nil {
 		return "", err
 	}
-	var r struct {
-		Status  string `json:"status"`
-		Message string `json:"message"`
-	}
-	if json.Unmarshal(out, &r) != nil {
-		return "", fmt.Errorf("paseo send: bad output %s", truncate(string(out), 200))
-	}
-	switch r.Status {
-	case "completed":
-		return b.fetchLastReply(ctx, agentID)
-	case "permission":
-		// Voice can't wait for a human: deny the request and take whatever
-		// the agent settles on without the tool.
-		b.paseoCmd(ctx, "permit", "deny", agentID, "--all")
-		b.paseoCmd(ctx, "wait", agentID, "--timeout", "30")
-		if text, err := b.fetchLastReply(ctx, agentID); err == nil {
-			return text, nil
-		}
-		return "Такое действие мне нельзя.", nil
-	default:
-		return "", fmt.Errorf("paseo send status %q: %s", r.Status, r.Message)
-	}
+	return b.finishPaseoSend(ctx, agentID, out)
 }
 
-func (b *bridge) fetchLastReply(ctx context.Context, agentID string) (string, error) {
+// lastOfType returns id and text of the newest timeline item of the given
+// type; the id tells a fresh item from a stale one.
+func (b *bridge) lastOfType(ctx context.Context, agentID, itemType string) (string, string, error) {
 	out, err := b.paseoCmd(ctx, "logs", agentID, "--tail", "12", "--json")
 	if err != nil {
-		return "", fmt.Errorf("paseo logs: %w", err)
+		return "", "", fmt.Errorf("paseo logs: %w", err)
 	}
 	var r struct {
 		Items []struct {
-			Type string `json:"type"`
-			Text string `json:"text"`
+			Type      string `json:"type"`
+			Text      string `json:"text"`
+			MessageID string `json:"messageId"`
 		} `json:"items"`
 	}
 	if json.Unmarshal(out, &r) != nil {
-		return "", fmt.Errorf("paseo logs: bad output %s", truncate(string(out), 200))
+		return "", "", fmt.Errorf("paseo logs: bad output %s", truncate(string(out), 200))
 	}
 	for i := len(r.Items) - 1; i >= 0; i-- {
-		if r.Items[i].Type == "assistant_message" && strings.TrimSpace(r.Items[i].Text) != "" {
-			return strings.TrimSpace(r.Items[i].Text), nil
+		if r.Items[i].Type == itemType && strings.TrimSpace(r.Items[i].Text) != "" {
+			return r.Items[i].MessageID, strings.TrimSpace(r.Items[i].Text), nil
 		}
 	}
-	return "", fmt.Errorf("no assistant_message in last %d items", len(r.Items))
+	return "", "", fmt.Errorf("no %s in last %d items", itemType, len(r.Items))
 }
 
-func (b *bridge) askVoice(ctx context.Context, question string) (string, error) {
+func (b *bridge) lastAssistant(ctx context.Context, agentID string) (string, string, error) {
+	return b.lastOfType(ctx, agentID, "assistant_message")
+}
+
+func (b *bridge) fetchLastReply(ctx context.Context, agentID string) (string, error) {
+	_, text, err := b.lastAssistant(ctx, agentID)
+	return text, err
+}
+
+func (b *bridge) askVoice(ctx context.Context, question, client string) (string, error) {
 	b.mu.Lock()
 	defer b.mu.Unlock()
 
@@ -320,18 +379,60 @@ func (b *bridge) askVoice(ctx context.Context, question string) (string, error) 
 				return "", err
 			}
 			b.saveAgentID(id)
+			go b.sweepVoiceAgents(id)
 		}
+		// Baseline for the late-marker watcher: the turn keeps running
+		// daemon-side even if the caller is about to leave, and any
+		// assistant_message other than this one is new.
+		prevID, _, _ := b.lastAssistant(ctx, b.agentID)
 		text, err := b.paseoSend(ctx, b.agentID, question)
 		if err == nil {
 			b.touchAgentFile()
 			return text, nil
 		} else if ctx.Err() != nil {
-			return "", fmt.Errorf("paseo timeout after %s", b.cfg.timeout)
+			b.watchLateMarker(b.agentID, client, prevID)
+			if ctx.Err() == context.DeadlineExceeded {
+				return "", fmt.Errorf("paseo timeout after %s", b.cfg.timeout)
+			}
+			return "", fmt.Errorf("paseo aborted: %v", ctx.Err())
 		}
 		log.Printf("voice agent send failed, recreating session: %v", err)
 		b.agentID = ""
 	}
 	return "", fmt.Errorf("voice agent unreachable after recreate")
+}
+
+// sweepVoiceAgents hard-deletes leftover source=voice agents in the voice
+// workspace: the recreate path above forgets a failed agent without deleting
+// it, and crashed runs leak the same way — orphans linger as dead
+// Voice-assistant cards in the Paseo UI. Runs detached so the listing and
+// deletes don't eat the voice turn's deadline.
+func (b *bridge) sweepVoiceAgents(keepID string) {
+	ctx, cancel := context.WithTimeout(context.Background(), 2*time.Minute)
+	defer cancel()
+	out, err := b.paseoCmd(ctx, "ls", "--global", "--all", "--label", "source=voice", "--json")
+	if err != nil {
+		log.Printf("voice sweep list: %v", err)
+		return
+	}
+	var agents []struct {
+		ID  string `json:"id"`
+		Cwd string `json:"cwd"`
+	}
+	if json.Unmarshal(out, &agents) != nil {
+		log.Printf("voice sweep list: bad output %s", truncate(string(out), 200))
+		return
+	}
+	for _, a := range agents {
+		if a.ID == keepID || !strings.EqualFold(a.Cwd, b.cfg.workspaceDir) {
+			continue
+		}
+		if _, err := b.paseoCmd(ctx, "delete", a.ID); err != nil {
+			log.Printf("voice sweep delete %s: %v", a.ID, err)
+		} else {
+			log.Printf("voice sweep deleted orphan %s", a.ID)
+		}
+	}
 }
 
 func completionResponse(model, text string) chatCompletion {
@@ -370,7 +471,8 @@ func lastUserMessage(messages []chatMessage) string {
 	return ""
 }
 
-// Dedup is keyed by client IP so one sender can't replay the same forward.
+// Dedup is keyed by client IP plus target chat so one sender can't replay
+// the same forward to the same person.
 func clientIP(remoteAddr string) string {
 	host, _, err := net.SplitHostPort(remoteAddr)
 	if err != nil {
@@ -384,17 +486,17 @@ func clientIP(remoteAddr string) string {
 // payloads are refused within this window (quasar context ttl is 300s).
 const telegramDedupTTL = 10 * time.Minute
 
-func (b *bridge) alreadySent(client, text string) bool {
+func (b *bridge) alreadySent(key, text string) bool {
 	b.replyMu.Lock()
 	defer b.replyMu.Unlock()
-	e, ok := b.lastSent[client]
+	e, ok := b.lastSent[key]
 	return ok && e.text == text && time.Since(e.at) < telegramDedupTTL
 }
 
-func (b *bridge) rememberSent(client, text string) {
+func (b *bridge) rememberSent(key, text string) {
 	b.replyMu.Lock()
 	defer b.replyMu.Unlock()
-	b.lastSent[client] = sentEntry{text: text, at: time.Now()}
+	b.lastSent[key] = sentEntry{text: text, at: time.Now()}
 }
 
 // --- Quasar routing classifier fast-path ---
@@ -565,6 +667,110 @@ func (b *bridge) classifyViaDevin(ctx context.Context, prompt string) (string, e
 	return strings.TrimSpace(string(out)), nil
 }
 
+// --- "повтори" fast-path ---
+//
+// "повтори" asks for the previous reply re-read verbatim — not a new
+// question. Sending it into the voice session spends a turn regenerating a
+// *different* answer and quotes the filler word into session context. The
+// reply is served straight from the session log instead: verbatim, no
+// turn, no thinking. Triggers are exact whole-phrase matches so requests
+// like "повтори слово холодильник" still reach the agent.
+
+var defaultRepeatPhrases = []string{
+	"повтори", "повтори еще раз", "повтори пожалуйста",
+	"еще раз", "еще разок", "скажи еще раз",
+	"повтори ответ", "повтори последний ответ", "повтори свой ответ",
+	"повтори что ты сказал", "что ты сказал",
+}
+
+func normalizePhrase(s string) string {
+	s = strings.ToLower(s)
+	s = strings.ReplaceAll(s, "ё", "е")
+	s = strings.Join(strings.Fields(s), " ")
+	return strings.Trim(s, " .!?…,;:")
+}
+
+func (b *bridge) isRepeatRequest(q string) bool {
+	return b.cfg.repeatPhrases[normalizePhrase(q)]
+}
+
+// turnTail locates the newest user_message and the newest non-empty
+// assistant_message in the session log; pending means a question is still
+// being answered daemon-side (a turn that outlived its caller).
+type turnTail struct {
+	asstText string
+	pending  bool
+}
+
+func (b *bridge) turnTail(ctx context.Context, agentID string) (turnTail, error) {
+	out, err := b.paseoCmd(ctx, "logs", agentID, "--tail", "12", "--json")
+	if err != nil {
+		return turnTail{}, fmt.Errorf("paseo logs: %w", err)
+	}
+	var r struct {
+		Items []struct {
+			Type string `json:"type"`
+			Text string `json:"text"`
+		} `json:"items"`
+	}
+	if json.Unmarshal(out, &r) != nil {
+		return turnTail{}, fmt.Errorf("paseo logs: bad output %s", truncate(string(out), 200))
+	}
+	var t turnTail
+	userIdx, asstIdx := -1, -1
+	for i, it := range r.Items {
+		switch it.Type {
+		case "user_message":
+			userIdx = i
+		case "assistant_message":
+			if s := strings.TrimSpace(it.Text); s != "" {
+				asstIdx, t.asstText = i, s
+			}
+		}
+	}
+	t.pending = userIdx > asstIdx
+	return t, nil
+}
+
+// Bounds of the repeat wait: when the newest user question has no answer
+// yet (orphan turn still running), poll until it lands — but stay inside
+// the ~64s Quasar client deadline.
+const repeatWaitMax = 50 * time.Second
+const repeatPoll = 4 * time.Second
+
+// repeatReply serves "повтори" without a voice turn: the verbatim newest
+// assistant_message from the session log. If that reply is still being
+// produced by an orphaned turn, it is waited on so the answer that missed
+// its deadline can still be heard.
+func (b *bridge) repeatReply(ctx context.Context) (string, error) {
+	agentID := b.loadAgentID()
+	// No voiceStale gate: an idle-expired session still holds the reply the
+	// caller wants re-heard — staleness is only a reason to drop context on
+	// the next real turn. A truly dead agent fails turnTail's paseo logs.
+	if agentID == "" {
+		return "Пока нечего повторять.", nil
+	}
+	ctx, cancel := context.WithTimeout(ctx, repeatWaitMax)
+	defer cancel()
+	for {
+		t, err := b.turnTail(ctx, agentID)
+		if err != nil {
+			return "", err
+		}
+		if !t.pending {
+			if t.asstText == "" {
+				return "Пока нечего повторять.", nil
+			}
+			return t.asstText, nil
+		}
+		select {
+		case <-ctx.Done():
+			return "Я ещё думаю — скажи повтори чуть позже.", nil
+		case <-time.After(repeatPoll):
+		}
+	}
+}
+
 // --- telegram forwarding via agent marker ---
 //
 // The voice agent answers with "TG_SEND:" on its own line when the user asks
@@ -573,37 +779,108 @@ func (b *bridge) classifyViaDevin(ctx context.Context, prompt string) (string, e
 // model's semantic decision, so any phrasing works and no input regex is
 // needed.
 
-const tgSendMarker = "TG_SEND:"
+// tgMarkerRe matches the forward marker anywhere in the reply: "TG_SEND:"
+// targets the owner's own chat, "TG_SEND_TO <name>:" resolves the name
+// through the contacts file. Case-insensitive; the payload follows the colon.
+var tgMarkerRe = regexp.MustCompile(`(?i)TG_SEND(?:_TO[ \t]*([^:\n]*))?[ \t]*:`)
 
-func telegramMarker(reply string) (string, bool) {
-	i := strings.Index(reply, tgSendMarker)
-	if i < 0 {
-		return "", false
+// telegramMarker returns the target contact name ("" = the owner's own
+// chat) and the payload to forward; ok is false without a marker or on an
+// empty payload.
+func telegramMarker(reply string) (target, payload string, ok bool) {
+	m := tgMarkerRe.FindStringSubmatchIndex(reply)
+	if m == nil {
+		return "", "", false
 	}
-	payload := strings.TrimSpace(reply[i+len(tgSendMarker):])
-	return payload, payload != ""
+	payload = strings.TrimSpace(reply[m[1]:])
+	if m[2] >= 0 {
+		target = strings.TrimSpace(reply[m[2]:m[3]])
+	}
+	return target, payload, payload != ""
 }
 
-func (b *bridge) actionForward(ctx context.Context, payload, client string) string {
-	if b.alreadySent(client, payload) {
+// resolveChat maps a marker target to a chat id: an empty name is the
+// owner's own chat (BOT_ID), anything else looks up the contacts file.
+func (b *bridge) resolveChat(target string) (int64, bool) {
+	if target == "" {
+		id, err := strconv.ParseInt(strings.TrimSpace(b.cfg.botChatID), 10, 64)
+		return id, err == nil
+	}
+	return b.contacts.lookup(target)
+}
+
+func (b *bridge) actionForward(ctx context.Context, target, payload, client string) string {
+	chatID, ok := b.resolveChat(target)
+	if !ok {
+		log.Printf("telegram send: unknown contact %q", target)
+		if target == "" {
+			return "Не получилось отправить."
+		}
+		return "Не знаю контакт " + target + "."
+	}
+	key := client + "|" + strconv.FormatInt(chatID, 10)
+	if b.alreadySent(key, payload) {
 		return "Уже отправлено."
 	}
-	if err := b.sendTelegram(ctx, payload); err != nil {
+	if err := b.sendTelegram(ctx, chatID, payload); err != nil {
 		log.Printf("telegram send: %v", err)
 		return "Не получилось отправить."
 	}
-	b.rememberSent(client, payload)
+	b.rememberSent(key, payload)
 	return "Отправлено."
 }
 
-func (b *bridge) sendTelegram(ctx context.Context, text string) error {
-	if b.cfg.botToken == "" || b.cfg.botChatID == "" {
-		return fmt.Errorf("telegram not configured: set BOT_TOKEN and BOT_ID")
+// markerWatchTTL bounds the late-marker watch below; afterwards a still
+// running orphan turn is killed via `paseo stop`.
+const markerWatchTTL = 6 * time.Minute
+
+// watchLateMarker keeps polling a voice turn whose HTTP caller is gone
+// (client cancel or TURN_TIMEOUT): the turn runs on daemon-side, and a
+// late TG_SEND marker is still delivered to Telegram. Each new
+// assistant_message becomes the baseline — an interrupted or markerless
+// turn just burns the TTL. alreadySent dedup inside actionForward covers
+// the case where a later live request forwarded the same payload. When the
+// TTL expires without a marker and the orphan's user_message is still the
+// session's tail, the hung turn is stopped — a newer user_message means a
+// live question owns the turn now, so it is left alone.
+func (b *bridge) watchLateMarker(agentID, client, prevMsgID string) {
+	ctx, cancel := context.WithTimeout(context.Background(), markerWatchTTL)
+	// Captured synchronously, while b.mu still blocks a fresh send: the
+	// newest user_message at this moment can only be our orphan's.
+	ourUserID, _, _ := b.lastOfType(ctx, agentID, "user_message")
+	go func() {
+		defer cancel()
+		for ctx.Err() == nil {
+			time.Sleep(10 * time.Second)
+			id, text, err := b.lastAssistant(ctx, agentID)
+			if err != nil || id == "" || id == prevMsgID {
+				continue
+			}
+			prevMsgID = id
+			if target, payload, ok := telegramMarker(text); ok {
+				log.Printf("late TG_SEND for %s: %s", client,
+					b.actionForward(context.Background(), target, payload, client))
+				return
+			}
+		}
+		uid, _, err := b.lastOfType(context.Background(), agentID, "user_message")
+		if err == nil && uid == ourUserID {
+			log.Printf("voice turn outlived caller by %s — paseo stop %s", markerWatchTTL, agentID)
+			if _, err := b.paseoCmd(context.Background(), "stop", agentID); err != nil {
+				log.Printf("paseo stop %s: %v", agentID, err)
+			}
+		}
+	}()
+}
+
+func (b *bridge) sendTelegram(ctx context.Context, chatID int64, text string) error {
+	if b.cfg.botToken == "" {
+		return fmt.Errorf("telegram not configured: set BOT_TOKEN")
 	}
 	ctx, cancel := context.WithTimeout(ctx, 60*time.Second)
 	defer cancel()
 	payload, _ := json.Marshal(map[string]any{
-		"chat_id": b.cfg.botChatID,
+		"chat_id": chatID,
 		"text":    text,
 	})
 
@@ -669,6 +946,163 @@ func (b *bridge) sendTelegramOnce(ctx context.Context, payload []byte) error {
 	return nil
 }
 
+// --- contacts & getUpdates poller ---
+//
+// The poller owns the bot's update queue — no other getUpdates consumer is
+// allowed (a manual debug call now returns an empty queue; watch bridge.log
+// instead). Every private-chat message teaches the contacts file the
+// sender's first name and username, so anyone who once wrote the bot becomes
+// a sendable TG_SEND_TO target. The offset lives only in memory: a restart
+// re-reads Telegram's ~24h backlog, which is idempotent and even re-learns
+// a deleted contacts file.
+
+type tgUpdate struct {
+	UpdateID int64            `json:"update_id"`
+	Message  *tgUpdateMessage `json:"message"`
+}
+
+type tgUpdateMessage struct {
+	From struct {
+		FirstName string `json:"first_name"`
+		Username  string `json:"username"`
+	} `json:"from"`
+	Chat struct {
+		ID   int64  `json:"id"`
+		Type string `json:"type"`
+	} `json:"chat"`
+}
+
+func (b *bridge) pollTelegram(ctx context.Context) {
+	var offset int64
+	for ctx.Err() == nil {
+		updates, err := b.getUpdates(ctx, offset)
+		if err != nil {
+			var apiErr *tgAPIError
+			if errors.As(err, &apiErr) {
+				log.Printf("telegram poller stopped: %v", err)
+				return
+			}
+			log.Printf("telegram poll: %v", err)
+			select {
+			case <-ctx.Done():
+				return
+			case <-time.After(3 * time.Second):
+			}
+			continue
+		}
+		for _, u := range updates {
+			offset = u.UpdateID + 1
+			if m := u.Message; m != nil && m.Chat.Type == "private" {
+				b.contacts.learn([]string{
+					strings.ToLower(strings.TrimSpace(m.From.FirstName)),
+					strings.ToLower(strings.TrimSpace(m.From.Username)),
+				}, m.Chat.ID)
+			}
+		}
+	}
+}
+
+func (b *bridge) getUpdates(ctx context.Context, offset int64) ([]tgUpdate, error) {
+	req, err := http.NewRequestWithContext(ctx, http.MethodGet,
+		fmt.Sprintf("https://api.telegram.org/bot%s/getUpdates?offset=%d&timeout=25",
+			b.cfg.botToken, offset), nil)
+	if err != nil {
+		return nil, err
+	}
+	resp, err := b.tgPoll.Do(req)
+	if err != nil {
+		var uerr *url.Error
+		if errors.As(err, &uerr) {
+			return nil, uerr.Err
+		}
+		return nil, err
+	}
+	defer resp.Body.Close()
+	var out struct {
+		OK          bool       `json:"ok"`
+		Description string     `json:"description"`
+		Result      []tgUpdate `json:"result"`
+	}
+	json.NewDecoder(resp.Body).Decode(&out)
+	if resp.StatusCode != http.StatusOK || !out.OK {
+		return nil, &tgAPIError{status: resp.StatusCode, desc: out.Description}
+	}
+	return out.Result, nil
+}
+
+// contactStore maps lowercased names/aliases to Telegram chat ids. The file
+// is the source of truth: every lookup re-reads it so hand-added aliases
+// apply without a restart, and learn merges into it so manual edits survive
+// between polls.
+type contactStore struct {
+	mu      sync.Mutex
+	path    string
+	entries map[string]int64
+}
+
+func (s *contactStore) readFile() map[string]int64 {
+	data, err := os.ReadFile(s.path)
+	if err != nil {
+		return nil
+	}
+	m := map[string]int64{}
+	if json.Unmarshal(data, &m) != nil {
+		return nil
+	}
+	norm := make(map[string]int64, len(m))
+	for k, v := range m {
+		norm[strings.ToLower(strings.TrimSpace(k))] = v
+	}
+	return norm
+}
+
+func (s *contactStore) current() map[string]int64 {
+	if m := s.readFile(); m != nil {
+		s.entries = m
+	}
+	return s.entries
+}
+
+func (s *contactStore) lookup(name string) (int64, bool) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	id, ok := s.current()[strings.ToLower(strings.TrimSpace(name))]
+	return id, ok
+}
+
+func (s *contactStore) learn(names []string, chatID int64) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	cur := s.current()
+	if cur == nil {
+		cur = map[string]int64{}
+	}
+	changed := false
+	for _, n := range names {
+		if n != "" && cur[n] != chatID {
+			cur[n] = chatID
+			log.Printf("tg: contact %q -> %d", n, chatID)
+			changed = true
+		}
+	}
+	if !changed {
+		return
+	}
+	s.entries = cur
+	data, err := json.MarshalIndent(cur, "", "  ")
+	if err != nil {
+		return
+	}
+	tmp := s.path + ".tmp"
+	if err := os.WriteFile(tmp, data, 0o644); err != nil {
+		log.Printf("tg: contacts write: %v", err)
+		return
+	}
+	if err := os.Rename(tmp, s.path); err != nil {
+		log.Printf("tg: contacts rename: %v", err)
+	}
+}
+
 func (b *bridge) handleChatCompletions(w http.ResponseWriter, r *http.Request) {
 	if r.Method != http.MethodPost {
 		writeOpenAIError(w, http.StatusMethodNotAllowed, "POST required")
@@ -715,7 +1149,25 @@ func (b *bridge) handleChatCompletions(w http.ResponseWriter, r *http.Request) {
 	}
 
 	start := time.Now()
-	text, err := b.askVoice(r.Context(), lastUserMessage(req.Messages))
+	client := clientIP(r.RemoteAddr)
+	question := lastUserMessage(req.Messages)
+
+	// "повтори" replays the last reply verbatim, session state untouched.
+	if b.isRepeatRequest(question) {
+		text, err := b.repeatReply(r.Context())
+		if err != nil {
+			log.Printf("req=%s repeat error after %s: %v", reqID, time.Since(start).Round(time.Millisecond), err)
+			text = "Пока нечего повторять."
+		}
+		if target, payload, ok := telegramMarker(text); ok {
+			text = b.actionForward(r.Context(), target, payload, client)
+		}
+		log.Printf("req=%s repeat in %s: %q", reqID, time.Since(start).Round(time.Millisecond), truncate(text, 500))
+		b.writeReply(w, req.Stream, b.cfg.ttsPrefix+text)
+		return
+	}
+
+	text, err := b.askVoice(r.Context(), question, client)
 	if err != nil {
 		log.Printf("req=%s paseo error after %s: %v", reqID, time.Since(start).Round(time.Millisecond), err)
 		writeOpenAIError(w, http.StatusBadGateway, err.Error())
@@ -725,8 +1177,8 @@ func (b *bridge) handleChatCompletions(w http.ResponseWriter, r *http.Request) {
 
 	// TG_SEND marker: the voice agent asks us to forward a payload to
 	// Telegram; the speaker hears a short confirmation instead of the body.
-	if payload, ok := telegramMarker(text); ok {
-		text = b.actionForward(r.Context(), payload, clientIP(r.RemoteAddr))
+	if target, payload, ok := telegramMarker(text); ok {
+		text = b.actionForward(r.Context(), target, payload, client)
 	}
 
 	// TTS markup prefix (e.g. <speaker voice="zahar" emotion="evil">) applies to
@@ -779,6 +1231,7 @@ func main() {
 
 	cfg := loadConfig()
 	b := &bridge{cfg: cfg, lastSent: make(map[string]sentEntry)}
+	b.contacts = &contactStore{path: cfg.contactsFile}
 	tr := http.DefaultTransport.(*http.Transport).Clone()
 	if cfg.proxyURL != "" {
 		if u, err := url.Parse(cfg.proxyURL); err == nil {
@@ -786,6 +1239,12 @@ func main() {
 		}
 	}
 	b.tgHTTP = &http.Client{Transport: tr, Timeout: 15 * time.Second}
+	// The long-poll needs headroom over getUpdates?timeout=25; sharing the
+	// proxied transport with the send client is fine.
+	b.tgPoll = &http.Client{Transport: tr, Timeout: 45 * time.Second}
+	if cfg.botToken != "" {
+		go b.pollTelegram(context.Background())
+	}
 
 	mux := http.NewServeMux()
 	mux.HandleFunc("/healthz", func(w http.ResponseWriter, r *http.Request) {
