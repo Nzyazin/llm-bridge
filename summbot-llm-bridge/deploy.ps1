@@ -7,7 +7,7 @@ $runtimeWorkspace = Join-Path $runtime 'workspace'
 $exe = Join-Path $runtime 'summbot-llm-bridge.exe'
 $nextExe = Join-Path $runtime 'summbot-llm-bridge.next.exe'
 New-Item -ItemType Directory -Force -Path $runtime, $runtimeRun, $runtimeWorkspace | Out-Null
-Copy-Item -LiteralPath (Join-Path $package 'workspace\AGENTS.md') -Destination (Join-Path $runtimeWorkspace 'AGENTS.md') -Force
+Copy-Item -LiteralPath (Join-Path $package 'workspace\agent-instructions.md') -Destination (Join-Path $runtimeWorkspace 'AGENTS.md') -Force
 Copy-Item -Path (Join-Path $package 'runtime\*.ps1') -Destination $runtime -Force
 Push-Location $repoRoot
 try {

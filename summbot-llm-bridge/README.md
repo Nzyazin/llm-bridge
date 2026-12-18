@@ -7,7 +7,8 @@ SummBot → POST :8766/v1/chat/completions → disposable Paseo/Devin agent → 
 ```
 
 - Listens on `:8766` by default.
-- Uses `workspace/AGENTS.md` for the isolated agent instructions.
+- Uses `workspace/agent-instructions.md` for the isolated agent instructions
+  (deployed to the runtime workspace as `AGENTS.md`).
 - Persists the Paseo workspace id in `run/workspace.id`.
 - Allows only `ALLOWED_CIDR` callers (SummBot Docker and WSL NAT ranges by default).
 - Has no Telegram credentials or message-forwarding logic.
@@ -26,8 +27,9 @@ powershell -NoProfile -ExecutionPolicy Bypass -File C:\OSPanel\domains\Golang\ll
 curl http://localhost:8766/healthz
 ```
 
-Or use the deploy helper, which also syncs `workspace/AGENTS.md` and the
-launcher scripts from `runtime/` to the runtime directory:
+Or use the deploy helper, which also syncs `workspace/agent-instructions.md`
+(as `workspace/AGENTS.md`) and the launcher scripts from `runtime/` to the
+runtime directory:
 
 ```powershell
 powershell -NoProfile -ExecutionPolicy Bypass -File .\summbot-llm-bridge\deploy.ps1
